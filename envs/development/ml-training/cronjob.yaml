@@ -1,0 +1,56 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: oee-anomaly-trainer
+  namespace: mlops
+spec:
+  # 02:00 UTC, after the daily 6am SGT bulk of the previous day's production
+  # events has long landed and well clear of the sandbox's 6am UTC teardown
+  # sweep - 02:00 UTC is 10:00 SGT, nowhere near either boundary.
+  schedule: "0 2 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      # A stuck training run (e.g. RDS unreachable, hung read) should not
+      # block tomorrow's schedule indefinitely.
+      activeDeadlineSeconds: 1800
+      backoffLimit: 2
+      template:
+        metadata:
+          labels:
+            app: oee-anomaly-trainer
+        spec:
+          restartPolicy: Never
+          serviceAccountName: ml-training
+          containers:
+            - name: trainer
+              # Replaced by the ML pipeline's GitHub Actions workflow on every
+              # push to ml/trainer/**, same lockstep pattern as the web app.
+              image: 255945442255.dkr.ecr.us-east-1.amazonaws.com/astra-eks-development-ml-trainer:latest
+              env:
+                - name: DATABASE_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: astra-ml-reader-credentials
+                      key: DATABASE_URL
+                # In-cluster Service DNS; ClusterIP, port 80 (mlflow.yaml).
+                - name: MLFLOW_TRACKING_URI
+                  value: "http://mlflow.mlops.svc.cluster.local:80"
+                - name: MLFLOW_EXPERIMENT
+                  value: "oee-anomaly-detection"
+                - name: MIN_TRAINING_ROWS
+                  value: "200"
+                # Where upload_training_set (ml/trainer/train.py) writes the
+                # training set parquet the drift monitor reads as its
+                # reference distribution.
+                - name: ML_BUCKET
+                  value: "astra-eks-development-ml"
+              resources:
+                requests:
+                  cpu: 250m
+                  memory: 512Mi
+                limits:
+                  cpu: 1
+                  memory: 1Gi

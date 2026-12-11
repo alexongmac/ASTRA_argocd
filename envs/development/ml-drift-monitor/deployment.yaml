@@ -1,0 +1,63 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: astra-ml-drift-monitor
+  namespace: mlops
+spec:
+  # One replica: astra_oee_drift_last_run_timestamp/_error are process-local
+  # state with no shared store behind them, so two replicas would each
+  # report their own independent cycle and a Prometheus scrape could land on
+  # either - confusing with no benefit, since this isn't a request-serving
+  # workload that needs the redundancy.
+  replicas: 1
+  selector:
+    matchLabels:
+      app: astra-ml-drift-monitor
+  template:
+    metadata:
+      labels:
+        app: astra-ml-drift-monitor
+    spec:
+      serviceAccountName: ml-drift-monitor
+      containers:
+        - name: drift-monitor
+          # Replaced by the ML pipeline's GitHub Actions workflow on every
+          # push to ml/drift-monitor/**, same lockstep pattern as ml/inference.
+          image: 255945442255.dkr.ecr.us-east-1.amazonaws.com/astra-eks-development-ml-drift-monitor:latest
+          ports:
+            - containerPort: 8080
+          env:
+            # The same astra_ml_reader login the Training CronJob uses,
+            # already synced into this namespace by its ExternalSecret
+            # (envs/development/ml-training/external-secret.yaml) - no
+            # second ExternalSecret needed for the same credential.
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: astra-ml-reader-credentials
+                  key: DATABASE_URL
+            - name: ML_BUCKET
+              value: "astra-eks-development-ml"
+            - name: DRIFT_WINDOW_HOURS
+              value: "24"
+            - name: REFRESH_INTERVAL_S
+              value: "3600"
+            - name: MIN_CURRENT_ROWS
+              value: "30"
+          resources:
+            requests:
+              cpu: 200m
+              memory: 512Mi
+            limits:
+              cpu: 1
+              memory: 1Gi
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 15

@@ -110,13 +110,46 @@ spec:
                 memory: 64Mi
         prometheus:
           prometheusSpec:
+            # Without a storage spec the chart keeps the metrics database in an
+            # emptyDir, so every time the pod is rescheduled (a node scale-in,
+            # a drain, a node failure) all metric history is lost and Grafana's
+            # graphs start empty. A PVC keeps it across restarts.
+            #
+            # Sizing, measured 2026-11-27: about 0.7 GB per day (246,000
+            # series, 6,450 samples/s, 1.2 bytes per sample), so 10 days is
+            # about 7-8 GB. 20Gi leaves room for the WAL and for compaction,
+            # which needs spare space while it rewrites blocks. retentionSize
+            # makes Prometheus delete the oldest data at 16GB, so a burst of new
+            # series fills the cap and not the disk; whichever of retention or
+            # retentionSize is reached first wins.
+            #
+            # An EBS volume is zone-locked, so this pins the pod to the zone the
+            # volume was created in - the same arrangement as Grafana and Loki.
+            # A StatefulSet with one replica stops the old pod before starting
+            # the new one, so there is no attach deadlock like Grafana's.
+            retention: 10d
+            retentionSize: 16GB
+            storageSpec:
+              volumeClaimTemplate:
+                spec:
+                  storageClassName: gp3
+                  accessModes:
+                    - ReadWriteOnce
+                  resources:
+                    requests:
+                      storage: 20Gi
+            # Measured 2026-11-27: 934 MiB in use, 951 MiB peak over 6 days,
+            # against the old 1Gi limit - it survived only because a restart
+            # started from an empty emptyDir. With a volume, a restart replays
+            # the WAL (about 220 MB) and loads the blocks, which needs more
+            # memory than steady state, so 1Gi would risk an OOM crash loop.
             resources:
               requests:
                 cpu: 100m
-                memory: 256Mi
+                memory: 768Mi
               limits:
                 cpu: 500m
-                memory: 1Gi
+                memory: 2Gi
         alertmanager:
           # Mount the Discord webhook URL from a secret created out-of-band
           # (kubectl create secret generic alertmanager-discord -n monitoring
