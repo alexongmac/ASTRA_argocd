@@ -1,0 +1,29 @@
+# External access for manual testing/demos, same posture as MLflow's ingress:
+# no built-in authentication on this API, so it gets the same
+# monitoring-basic-auth middleware.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: astra-ml-inference
+  namespace: mlops
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    traefik.ingress.kubernetes.io/router.middlewares: monitoring-basic-auth@kubernetescrd
+    external-dns.kubernetes.io/hostname: astra-ml-inference.sctp-sandbox.com
+spec:
+  ingressClassName: traefik
+  tls:
+    - hosts:
+        - astra-ml-inference.sctp-sandbox.com
+      secretName: astra-ml-inference-tls
+  rules:
+    - host: astra-ml-inference.sctp-sandbox.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: astra-ml-inference
+                port:
+                  number: 80

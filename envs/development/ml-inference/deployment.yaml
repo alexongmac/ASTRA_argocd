@@ -1,0 +1,54 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: astra-ml-inference
+  namespace: mlops
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: astra-ml-inference
+  template:
+    metadata:
+      labels:
+        app: astra-ml-inference
+    spec:
+      serviceAccountName: ml-inference
+      containers:
+        - name: ml-inference
+          # Replaced by the ML pipeline's GitHub Actions workflow on every
+          # push to ml/inference/**, same lockstep pattern as ml/trainer.
+          image: 255945442255.dkr.ecr.us-east-1.amazonaws.com/astra-eks-development-ml-inference:latest
+          ports:
+            - containerPort: 8080
+          env:
+            # In-cluster Service DNS; ClusterIP, port 80 (mlflow.yaml).
+            - name: MLFLOW_TRACKING_URI
+              value: "http://mlflow.mlops.svc.cluster.local:80"
+            - name: MLFLOW_MODEL_NAME
+              value: "oee-anomaly-detector"
+            - name: MLFLOW_MODEL_VERSION
+              value: "latest"
+          resources:
+            requests:
+              cpu: 200m
+              memory: 512Mi
+            limits:
+              cpu: 1
+              memory: 1Gi
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 10
+            # load_model (app.py) downloads the model from S3 on every pod
+            # start, not just the first one - give it real time to finish
+            # before traffic arrives, longer than the web app's probe.
+            periodSeconds: 10
+            failureThreshold: 12
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 30
+            periodSeconds: 20

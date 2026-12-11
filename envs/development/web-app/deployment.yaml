@@ -3,8 +3,12 @@ kind: Deployment
 metadata:
   name: astra-web-app
   namespace: web-app
+  annotations:
+    # Reloader restarts the pods when astra-db-credentials changes after an
+    # RDS password rotation.
+    reloader.stakater.com/auto: "true"
 spec:
-  replicas: 2
+  # replica count is managed by the HPA (hpa.yaml), not here
   selector:
     matchLabels:
       app: astra-web-app
@@ -17,14 +21,16 @@ spec:
       containers:
         - name: astra-web-app
           # Replaced by web-app-deploy.yml on every push to app/**
-          image: 255945442255.dkr.ecr.us-east-1.amazonaws.com/astra-eks-development-app:bc2858e69ead7d9c6350e6be2de42e1300145c5b
+          image: 255945442255.dkr.ecr.us-east-1.amazonaws.com/astra-eks-development-app:367152944e0ee30a8984e33dac383dec6ea584ed
           ports:
             - containerPort: 3000
           env:
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
-                  name: astra-web-app
+                  # Kept current by External Secrets from the RDS-managed
+                  # password (external-secret.yaml); not edited by hand.
+                  name: astra-db-credentials
                   key: DATABASE_URL
             - name: AUTH_SECRET
               valueFrom:
@@ -65,6 +71,8 @@ kind: Deployment
 metadata:
   name: astra-web-app-worker
   namespace: web-app
+  annotations:
+    reloader.stakater.com/auto: "true"
 spec:
   replicas: 1
   selector:
@@ -78,19 +86,27 @@ spec:
       serviceAccountName: astra-web-app
       containers:
         - name: worker
-          image: 255945442255.dkr.ecr.us-east-1.amazonaws.com/astra-eks-development-app:bc2858e69ead7d9c6350e6be2de42e1300145c5b
+          image: 255945442255.dkr.ecr.us-east-1.amazonaws.com/astra-eks-development-app:367152944e0ee30a8984e33dac383dec6ea584ed
           command: ["node", "dist/worker.cjs"]
           env:
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
-                  name: astra-web-app
+                  # Kept current by External Secrets from the RDS-managed
+                  # password (external-secret.yaml); not edited by hand.
+                  name: astra-db-credentials
                   key: DATABASE_URL
             - name: SQS_QUEUE_URL
               valueFrom:
                 secretKeyRef:
                   name: astra-web-app
                   key: SQS_QUEUE_URL
+            - name: DISCORD_WEBHOOK_URL
+              valueFrom:
+                secretKeyRef:
+                  name: r2d2-discord
+                  key: webhook-url
+                  optional: true
           resources:
             requests:
               cpu: 50m

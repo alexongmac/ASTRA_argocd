@@ -1,0 +1,53 @@
+# Without the release: kube-prometheus-stack label, this PrometheusRule is
+# never selected: the chart's ruleSelectorNilUsesHelmValues defaults to true
+# (confirmed in chart 93.2.2's values.yaml), which makes Prometheus require
+# that label on every PrometheusRule - same gotcha as the ServiceMonitor's
+# release label (see servicemonitor.yaml in this directory).
+#
+# Routes to the existing discord receiver (Applications/kube-prometheus-stack.yaml's
+# alertmanager.config) via severity: warning - no new Alertmanager/Discord
+# wiring needed, since that receiver and its webhook secret already exist.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: astra-ml-drift
+  namespace: mlops
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: astra-ml-drift
+      rules:
+        - alert: OeeDataDriftDetected
+          # astra_oee_drift_detected is set to 1 only after a cycle that ran
+          # to completion (ml/drift-monitor/monitor.py's run_cycle) - `for:
+          # 2h` means it has to hold across at least two of the default
+          # hourly cycles before paging, not fire on one borderline reading.
+          expr: astra_oee_drift_detected == 1
+          for: 2h
+          labels:
+            severity: warning
+          annotations:
+            summary: "OEE data drift detected against the training set"
+            description: >-
+              The last two drift cycles both found astra_oee_drift_share >= 0.5
+              (half or more of the trained features have drifted from
+              training-sets/latest.parquet). The registered oee-anomaly-detector
+              model may no longer reflect current production conditions;
+              consider running the Training CronJob early.
+
+        - alert: OeeDriftMonitorCycleFailing
+          # astra_oee_drift_last_run_error is set whenever run_cycle raises -
+          # most often S3/RDS unreachable, or too few current rows. `for: 3h`
+          # (three failed hourly cycles) rules out one transient blip.
+          expr: astra_oee_drift_last_run_error == 1
+          for: 3h
+          labels:
+            severity: warning
+          annotations:
+            summary: "The OEE drift monitor has failed its last several cycles"
+            description: >-
+              astra-ml-drift-monitor has not completed a drift cycle in over
+              3 hours. Check its logs - likely causes are RDS/S3
+              unreachability or too few oee_summaries rows in the current
+              window (MIN_CURRENT_ROWS).

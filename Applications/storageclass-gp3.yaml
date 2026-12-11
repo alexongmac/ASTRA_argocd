@@ -1,0 +1,29 @@
+# gp3 volumes for new PersistentVolumeClaims, provisioned by the EBS CSI driver
+# (the aws-ebs-csi-driver addon in 18-ebs-csi.tf).
+#
+# The cluster's only other class, gp2, uses the legacy in-tree provisioner
+# (kubernetes.io/aws-ebs). gp3 costs about 20% less per GB and gives every
+# volume 3,000 IOPS and 125 MB/s whatever its size, where a small gp2 volume
+# gets the 100 IOPS minimum.
+#
+# Parameters cannot be changed on an existing class, so a change means a new
+# class under a new name. A PVC's storageClassName is also immutable, which is
+# why the existing Grafana and Loki volumes keep naming gp2.
+#
+# Not encrypted, matching the volumes already in the cluster. To encrypt, add
+# `encrypted: "true"` in a new class.
+#
+# The driver's extraVolumeTags (18-ebs-csi.tf) put the project tags, including
+# NukeProtection, on every volume it creates.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: gp3
+provisioner: ebs.csi.aws.com
+parameters:
+  type: gp3
+  fsType: ext4
+# Create the volume in the zone where the pod is scheduled, not before.
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
+reclaimPolicy: Delete

@@ -1,0 +1,87 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: mlflow
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/compare-options: ServerSideDiff=true
+spec:
+  project: astra
+  source:
+    repoURL: https://community-charts.github.io/helm-charts
+    chart: mlflow
+    targetRevision: 1.11.7
+    helm:
+      releaseName: mlflow
+      valuesObject:
+        serviceAccount:
+          create: true
+          name: mlflow
+          annotations:
+            eks.amazonaws.com/role-arn: arn:aws:iam::255945442255:role/astra-eks-development-mlflow-role
+
+        # Run metadata (experiments, runs, params, metrics) in RDS, under the
+        # least-privilege astra_mlflow user and mlflow_db database
+        # (scripts/create-mlflow-db-user.sh in the ASTRA repo). The password
+        # comes from the astra-mlflow-db-credentials Secret that External
+        # Secrets keeps in step with Secrets Manager
+        # (mlflow-external-secret.yaml) - existingDatabaseSecret reads it
+        # without the password ever appearing in this values block.
+        backendStore:
+          databaseMigration: true
+          databaseConnectionCheck: true
+          mysql:
+            enabled: true
+            host: astra-mysql-db.chheppac9ozc.us-east-1.rds.amazonaws.com
+            port: 3306
+            database: mlflow_db
+            driver: pymysql
+          existingDatabaseSecret:
+            name: astra-mlflow-db-credentials
+            usernameKey: username
+            passwordKey: password
+
+        # Model and run artifacts in the ML bucket (31-mlops-s3.tf), under its
+        # own prefix. No access keys: the mlflow service account's EKS Pod
+        # Identity association (32-mlflow.tf) grants S3 access directly.
+        artifactRoot:
+          s3:
+            enabled: true
+            bucket: astra-eks-development-ml
+            path: mlflow-artifacts
+
+        # 1 GiB is more than MLflow's server process itself needs; headroom
+        # is for the sqlalchemy connection pool and for serving several
+        # artifact up/downloads concurrently against S3.
+        resources:
+          requests: { cpu: 100m, memory: 256Mi }
+          limits: { cpu: 500m, memory: 1Gi }
+
+        # Traffic only ever comes from inside the VPC (via the Traefik
+        # ingress, mlflow-ingress.yaml) or from the trainer/inference pods on
+        # the cluster network - ClusterIP (the chart default) is enough, no
+        # LoadBalancer needed. Port 80 is the chart's own default Service
+        # port (proxied to the container's port 5000); left unset here as a
+        # result.
+        service:
+          type: ClusterIP
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: mlops
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      - ServerSideApply=true
+      # mlflow-external-secret.yaml uses CRDs installed by the
+      # external-secrets Application; without this the first sync fails
+      # until those CRDs exist.
+      - SkipDryRunOnMissingResource=true
+    retry:
+      limit: 5
+      backoff:
+        duration: 10s
+        factor: 2
+        maxDuration: 5m

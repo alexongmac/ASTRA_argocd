@@ -1,0 +1,19 @@
+# Without the release: kube-prometheus-stack label, this ServiceMonitor is
+# simply never picked up by Prometheus - the object exists, the target never
+# appears, and nothing errors (same gotcha noted on Traefik's serviceMonitor
+# in bootstrap/traefik-app-development.yaml).
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: astra-ml-drift-monitor
+  namespace: mlops
+  labels:
+    release: kube-prometheus-stack
+spec:
+  selector:
+    matchLabels:
+      app: astra-ml-drift-monitor
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: 60s

@@ -23,7 +23,6 @@ rules:
       - pods/exec
       - services
       - configmaps
-      - secrets
       - serviceaccounts
       - persistentvolumeclaims
       - deployments
@@ -36,6 +35,12 @@ rules:
       - endpoints
       - events
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # secrets: no get/list - that would let anyone read astra-web-app's
+  # DATABASE_URL (astradb credentials) back out of the cluster. Charts can
+  # still create/update/delete their own secrets during install/upgrade.
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create", "update", "patch", "delete", "watch"]
   - apiGroups: ["rbac.authorization.k8s.io"]
     resources: ["roles", "rolebindings"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
@@ -100,28 +105,47 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
 
 ---
-# sre: cluster-wide read on everything plus the operational actions needed
-# to debug/mitigate incidents (logs, exec, scale, restart via patch on
-# deployments/statefulsets) - no RBAC or namespace management.
+# sre: read-only. Cluster-wide read on everything except secrets (pods, nodes,
+# services and the rest), plus pod logs. No exec, no delete, no create, update
+# or patch of anything: an SRE can look at the cluster but not change it.
+# Changes go through a developer or the cluster admin.
+#
+# Secrets are left out on purpose. They live in the core ("") group, which the
+# wildcard below does not cover, and only the cluster-admin identity
+# (AmazonEKSClusterAdminPolicy -> system:masters) can read the astra-web-app
+# Secret that holds the RDS astradb credentials.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
   name: sre
 rules:
-  - apiGroups: ["*"]
+  # Everything outside the core ("") API group, read-only.
+  - apiGroups: ["apps", "batch", "networking.k8s.io", "metrics.k8s.io", "argoproj.io", "aquasecurity.github.io", "kyverno.io", "wgpolicyk8s.io", "rbac.authorization.k8s.io", "autoscaling", "policy", "storage.k8s.io", "coordination.k8s.io", "discovery.k8s.io", "node.k8s.io", "scheduling.k8s.io", "apiextensions.k8s.io", "admissionregistration.k8s.io", "cert-manager.io", "acme.cert-manager.io", "traefik.io", "monitoring.coreos.com"]
     resources: ["*"]
     verbs: ["get", "list", "watch"]
+  # Core API group, read-only, everything except secrets.
   - apiGroups: [""]
-    resources: ["pods/log", "pods/exec"]
-    verbs: ["get", "create"]
-  - apiGroups: ["apps"]
     resources:
-      ["deployments", "deployments/scale", "statefulsets", "statefulsets/scale"]
-    verbs: ["patch", "update"]
-  - apiGroups: [""]
-    resources: ["pods"]
-    verbs: ["delete"]
+      - pods
+      - pods/log
+      - services
+      - configmaps
+      - serviceaccounts
+      - persistentvolumeclaims
+      - persistentvolumes
+      - endpoints
+      - events
+      - namespaces
+      - nodes
+      - replicationcontrollers
+      - resourcequotas
+      - limitranges
+      - componentstatuses
+      - podtemplates
+    verbs: ["get", "list", "watch"]
 ---
+# Unchanged from before: same name, same role reference (sre), so it applies in
+# place. Only the sre role's rules above got narrower.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:

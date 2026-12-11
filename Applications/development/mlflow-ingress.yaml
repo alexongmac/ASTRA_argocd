@@ -1,0 +1,29 @@
+# MLflow's UI has no built-in authentication (like Prometheus/Alertmanager),
+# so it gets the same monitoring-basic-auth middleware - unlike Grafana,
+# which has its own login and skips this annotation.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: astra-mlflow
+  namespace: mlops
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    traefik.ingress.kubernetes.io/router.middlewares: monitoring-basic-auth@kubernetescrd
+    external-dns.kubernetes.io/hostname: astra-mlflow.sctp-sandbox.com
+spec:
+  ingressClassName: traefik
+  tls:
+    - hosts:
+        - astra-mlflow.sctp-sandbox.com
+      secretName: astra-mlflow-tls
+  rules:
+    - host: astra-mlflow.sctp-sandbox.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: mlflow
+                port:
+                  number: 80

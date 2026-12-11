@@ -3,6 +3,15 @@ kind: Application
 metadata:
   name: kube-prometheus-stack
   namespace: argocd
+  # Without a label declared here, this resource's only label is the
+  # argocd.argoproj.io/instance tracking label ArgoCD adds itself (the key
+  # named by application.instanceLabelKey in argocd-cm). ArgoCD strips that
+  # label from the desired manifest before diffing, which left an empty map
+  # serialising as "labels: null" - never equal to the live object's absent
+  # key. The parent astra-root-ENV app therefore reported this permanently
+  # OutOfSync even though a sync succeeded and changed nothing.
+  labels:
+    app.kubernetes.io/part-of: astra
   annotations:
     argocd.argoproj.io/compare-options: ServerSideDiff=true
 spec:
@@ -10,11 +19,41 @@ spec:
   source:
     repoURL: https://prometheus-community.github.io/helm-charts
     chart: kube-prometheus-stack
-    targetRevision: 93.2.2 # example only; pin the version currently deployed
+    targetRevision: 93.2.2
     helm:
       releaseName: kube-prometheus-stack
       valuesObject:
         grafana:
+          # The chart's default for /var/lib/grafana is an emptyDir, so every
+          # pod restart silently discards everything made through the UI:
+          # dashboards, alert rules, sessions, preferences. Lost real work this
+          # way on 2026-11-21 when scaling the node group from 5 to 7 moved the
+          # pod - no warning, no error, just an empty Grafana.
+          #
+          # The 29 dashboards the chart ships come from ConfigMaps and are
+          # recreated on every start, which is what made the loss easy to miss:
+          # Grafana looks populated while the hand-made work is gone.
+          #
+          # An EBS volume is zone-locked, so this pins the pod to the volume's
+          # AZ. Fine at replicas: 1, and the same arrangement storage-loki-0
+          # already uses - that PVC survived both the node group rebuild and
+          # the nightly sweep.
+          persistence:
+            enabled: true
+            type: pvc
+            size: 5Gi
+            storageClassName: gp2
+            accessModes:
+              - ReadWriteOnce
+          # An RWO volume can be attached to one node at a time. The default
+          # RollingUpdate starts the new pod before stopping the old one, and
+          # when the scheduler puts it on a different node it waits forever in
+          # Init on FailedAttachVolume ("Volume is already used by pod(s)").
+          # Hit this on 2026-11-23 restarting Grafana to pick up Pod Identity
+          # credentials. Recreate stops the old pod first, costing a few
+          # seconds of downtime on each change instead of a deadlock.
+          deploymentStrategy:
+            type: Recreate
           # 256Mi OOMKilled Grafana 13.x on startup (search-index build etc.) -
           # needs more headroom than steady-state usage suggests.
           resources:
@@ -38,6 +77,19 @@ spec:
               access: proxy
               url: http://loki.monitoring.svc.cluster.local:3100
               isDefault: false
+            # AWS ALB and WAF metrics for the web app. The app is exposed
+            # through an ALB, not Traefik, so Traefik's metrics never see its
+            # traffic; CloudWatch is where request counts, 4XX/5XX and latency
+            # live. No keys here: authType "default" uses the AWS SDK chain,
+            # which picks up the Pod Identity credentials granted to this pod's
+            # service account by 22-grafana-cloudwatch.tf in the ASTRA repo.
+            - name: CloudWatch
+              type: cloudwatch
+              access: proxy
+              isDefault: false
+              jsonData:
+                authType: default
+                defaultRegion: us-east-1
         prometheusOperator:
           resources:
             requests:
@@ -58,14 +110,52 @@ spec:
                 memory: 64Mi
         prometheus:
           prometheusSpec:
+            # Without a storage spec the chart keeps the metrics database in an
+            # emptyDir, so every time the pod is rescheduled (a node scale-in,
+            # a drain, a node failure) all metric history is lost and Grafana's
+            # graphs start empty. A PVC keeps it across restarts.
+            #
+            # Sizing, measured 2026-11-27: about 0.7 GB per day (246,000
+            # series, 6,450 samples/s, 1.2 bytes per sample), so 10 days is
+            # about 7-8 GB. 20Gi leaves room for the WAL and for compaction,
+            # which needs spare space while it rewrites blocks. retentionSize
+            # makes Prometheus delete the oldest data at 16GB, so a burst of new
+            # series fills the cap and not the disk; whichever of retention or
+            # retentionSize is reached first wins.
+            #
+            # An EBS volume is zone-locked, so this pins the pod to the zone the
+            # volume was created in - the same arrangement as Grafana and Loki.
+            # A StatefulSet with one replica stops the old pod before starting
+            # the new one, so there is no attach deadlock like Grafana's.
+            retention: 10d
+            retentionSize: 16GB
+            storageSpec:
+              volumeClaimTemplate:
+                spec:
+                  storageClassName: gp3
+                  accessModes:
+                    - ReadWriteOnce
+                  resources:
+                    requests:
+                      storage: 20Gi
+            # Measured 2026-11-27: 934 MiB in use, 951 MiB peak over 6 days,
+            # against the old 1Gi limit - it survived only because a restart
+            # started from an empty emptyDir. With a volume, a restart replays
+            # the WAL (about 220 MB) and loads the blocks, which needs more
+            # memory than steady state, so 1Gi would risk an OOM crash loop.
             resources:
               requests:
                 cpu: 100m
-                memory: 256Mi
+                memory: 768Mi
               limits:
                 cpu: 500m
-                memory: 1Gi
+                memory: 2Gi
         alertmanager:
+          # Mount the Discord webhook URL from a secret created out-of-band
+          # (kubectl create secret generic alertmanager-discord -n monitoring
+          # --from-literal=webhook-url=...). Keeping it out of git means this
+          # file stays safe to commit; the tradeoff is that the secret must be
+          # recreated by hand if the namespace is ever rebuilt.
           alertmanagerSpec:
             replicas: 2
             resources:
@@ -75,6 +165,58 @@ spec:
               limits:
                 cpu: 100m
                 memory: 256Mi
+            secrets:
+              - alertmanager-discord
+          config:
+            global:
+              resolve_timeout: 5m
+            route:
+              group_by: ["alertname", "namespace"]
+              group_wait: 30s
+              group_interval: 5m
+              # 4h rather than the chart's 12h: long enough not to spam, short
+              # enough that a still-firing problem resurfaces within a workday.
+              repeat_interval: 4h
+              receiver: discord
+              routes:
+                # Watchdog fires constantly by design - it is the deadman switch
+                # proving the alert pipeline works. Routing it to Discord would
+                # post every repeat_interval forever.
+                - matchers:
+                    - alertname = "Watchdog"
+                  receiver: "null"
+                # EKS runs the control plane as a managed service, so these
+                # components are not scrapeable from inside the cluster and
+                # Prometheus permanently reports them down. They are false
+                # positives on every EKS cluster, not a real outage.
+                - matchers:
+                    - alertname =~ "KubeControllerManagerDown|KubeSchedulerDown|KubeProxyDown"
+                  receiver: "null"
+                - matchers:
+                    - severity = "critical"
+                  receiver: discord-critical
+            receivers:
+              - name: "null"
+              - name: discord
+                discord_configs:
+                  - webhook_url_file: /etc/alertmanager/secrets/alertmanager-discord/webhook-url
+                    send_resolved: true
+                    title: '{{ if eq .Status "firing" }}🔥{{ else }}✅{{ end }} [{{ .Status | toUpper }}] {{ .CommonLabels.alertname }}'
+                    message: |-
+                      {{ range .Alerts }}**{{ .Labels.severity }}** · `{{ .Labels.namespace }}{{ if .Labels.pod }}/{{ .Labels.pod }}{{ end }}`
+                      {{ .Annotations.summary }}
+                      {{ if .Annotations.description }}{{ .Annotations.description }}{{ end }}
+                      {{ end }}
+              - name: discord-critical
+                discord_configs:
+                  - webhook_url_file: /etc/alertmanager/secrets/alertmanager-discord/webhook-url
+                    send_resolved: true
+                    title: '{{ if eq .Status "firing" }}🚨{{ else }}✅{{ end }} [CRITICAL] {{ .CommonLabels.alertname }}'
+                    message: |-
+                      {{ range .Alerts }}**{{ .Labels.severity }}** · `{{ .Labels.namespace }}{{ if .Labels.pod }}/{{ .Labels.pod }}{{ end }}`
+                      {{ .Annotations.summary }}
+                      {{ if .Annotations.description }}{{ .Annotations.description }}{{ end }}
+                      {{ end }}
         prometheus-node-exporter:
           resources:
             requests:
@@ -91,6 +233,16 @@ spec:
             limits:
               cpu: 100m
               memory: 128Mi
+          # kube_pod_container_status_last_terminated_reason is opt-in: without
+          # this flag the metric has 0 series, so any rule referencing it is
+          # created, accepted, and never evaluated - no alert, no error. The
+          # chart also dropped KubeContainerOOMKilled, so without this an OOM
+          # kill surfaces only as a generic restart 15 minutes later with no
+          # indication that memory was the cause.
+          metricLabelsAllowlist:
+            - pods=[*]
+          extraArgs:
+            - --metric-opt-in-list=kube_pod_container_status_last_terminated_reason
         # --reuse-values: add every other value from your existing release here
   destination:
     server: https://kubernetes.default.svc
